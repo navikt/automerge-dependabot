@@ -5,6 +5,7 @@ jest.unstable_mockModule('@actions/core', () => core);
 
 const { findMergeablePRs, extractMultipleDependencyInfo, checkPRMergeability, approvePullRequest, updatePRBranch, waitForChecksAfterUpdate, evaluateChecks } = await import('../src/pullRequests.js');
 const { setupTestEnvironment, createMockPR } = await import('./helpers/mockSetup.js');
+const { getFilterReasons } = await import('../src/filters.js');
 
 describe('PullRequests Module', () => {
   let originalDate;
@@ -1232,11 +1233,13 @@ Updates dependency-B from 2.1.0 to 2.1.1
       commits: 1,
       mergeable: true,
       mergeable_state: 'clean',
+      base: { ref: 'main', sha: 'base123' },
       head: { sha: 'updated123' }
     };
 
     beforeEach(() => {
       mockOctokit = {
+        graphql: jest.fn(),
         rest: {
           pulls: {
             get: jest.fn().mockResolvedValue({ data: prDetails }),
@@ -1244,7 +1247,13 @@ Updates dependency-B from 2.1.0 to 2.1.1
               data: [{ sha: 'updated123', author: { login: 'dependabot[bot]' }, committer: { login: 'custom-app[bot]' } }]
             })
           },
-          repos: { getCombinedStatusForRef: jest.fn().mockResolvedValue({ data: { state: 'success', total_count: 1 } }) },
+          repos: {
+            getCombinedStatusForRef: jest.fn().mockResolvedValue({ data: { state: 'success', total_count: 1 } }),
+            getBranchRules: jest.fn().mockResolvedValue({ data: [] }),
+            getBranch: jest.fn().mockResolvedValue({
+              data: { protection: { required_status_checks: { contexts: [], checks: [] } } }
+            })
+          },
           checks: { listForRef: jest.fn().mockResolvedValue({ data: { check_runs: [] } }) }
         }
       };
@@ -1261,6 +1270,167 @@ Updates dependency-B from 2.1.0 to 2.1.1
       expect(mockOctokit.rest.pulls.listCommits).toHaveBeenCalled();
       expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Checks passed for PR #1'));
     });
+
+    test('waits for a classic required legacy status to appear and succeed', async () => {
+      jest.useFakeTimers();
+      mockOctokit.rest.repos.getBranch.mockResolvedValue({
+        data: {
+          protection: {
+            required_status_checks: {
+              contexts: ['legacy-ci'],
+              checks: [{ context: 'legacy-ci', app_id: null }]
+            }
+          }
+        }
+      });
+      let ready = false;
+      mockOctokit.rest.pulls.get.mockImplementation(async () => ({
+        data: { ...prDetails, mergeable_state: ready ? 'clean' : 'blocked' }
+      }));
+      mockOctokit.rest.repos.getCombinedStatusForRef
+        .mockResolvedValueOnce({ data: { state: 'pending', total_count: 0, statuses: [] } })
+        .mockResolvedValueOnce({
+          data: { state: 'pending', total_count: 1, statuses: [{ context: 'legacy-ci', state: 'pending' }] }
+        })
+        .mockImplementation(async () => {
+          ready = true;
+          return {
+            data: { state: 'success', total_count: 1, statuses: [{ context: 'legacy-ci', state: 'success' }] }
+          };
+        });
+
+      const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 10);
+      await jest.runAllTimersAsync();
+
+      expect(await result).toEqual(prDetails);
+    });
+
+    test.each(['check runs', 'legacy statuses'])('finds required results beyond the first page of %s', async source => {
+      jest.useFakeTimers();
+      mockOctokit.rest.repos.getBranchRules.mockResolvedValue({
+        data: [{
+          type: 'required_status_checks',
+          parameters: { required_status_checks: [{ context: 'required-ci' }] }
+        }]
+      });
+      if (source === 'check runs') {
+        mockOctokit.rest.checks.listForRef.mockImplementation(async ({ page = 1 }) => ({
+          data: {
+            check_runs: page === 1
+              ? Array.from({ length: 100 }, (_, i) => ({ name: `optional-${i}`, status: 'completed', conclusion: 'success' }))
+              : [{ name: 'required-ci', status: 'completed', conclusion: 'success' }]
+          }
+        }));
+      } else {
+        mockOctokit.rest.repos.getCombinedStatusForRef.mockImplementation(async ({ page = 1 }) => ({
+          data: {
+            state: 'success',
+            total_count: 101,
+            statuses: page === 1
+              ? Array.from({ length: 100 }, (_, i) => ({ context: `optional-${i}`, state: 'success' }))
+              : [{ context: 'required-ci', state: 'success' }]
+          }
+        }));
+      }
+
+      const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 10);
+      await jest.runAllTimersAsync();
+
+      expect(await result).toEqual(prDetails);
+    });
+
+    test.each([true, false])('accepts app-restricted legacy statuses only when GitHub marks them required: %s', async isRequired => {
+      jest.useFakeTimers();
+      mockOctokit.rest.repos.getBranchRules.mockResolvedValue({
+        data: [{
+          type: 'required_status_checks',
+          parameters: { required_status_checks: [{ context: 'legacy-ci', integration_id: 12345 }] }
+        }]
+      });
+      mockOctokit.rest.repos.getCombinedStatusForRef.mockResolvedValue({
+        data: { state: 'success', total_count: 1, statuses: [{ context: 'legacy-ci', state: 'success' }] }
+      });
+      mockOctokit.graphql.mockResolvedValue({
+        repository: {
+          object: { status: { contexts: [{ context: 'legacy-ci', state: 'SUCCESS', isRequired }] } }
+        }
+      });
+
+      const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 10);
+      await jest.runAllTimersAsync();
+
+      expect(await result).toEqual(isRequired ? prDetails : null);
+    });
+
+    test.each(['missing check', 'later rules page', 'wrong app', 'rules unavailable', 'branch unavailable'])(
+      'skips safely and records why required checks could not be verified: %s', async scenario => {
+        jest.useFakeTimers();
+        const previousReasons = getFilterReasons(1)?.length || 0;
+        const requiredRule = {
+          type: 'required_status_checks',
+          parameters: {
+            required_status_checks: [{ context: 'required-ci', integration_id: 15368 }]
+          }
+        };
+        mockOctokit.rest.repos.getBranchRules.mockResolvedValue({ data: [requiredRule] });
+        if (scenario === 'later rules page') {
+          mockOctokit.rest.repos.getBranchRules.mockImplementation(async ({ page }) => ({
+            data: page === 1 ? Array.from({ length: 100 }, () => ({ type: 'pull_request' })) : [requiredRule]
+          }));
+        } else if (scenario === 'wrong app') {
+          mockOctokit.rest.checks.listForRef.mockResolvedValue({
+            data: { check_runs: [{ name: 'required-ci', app: { id: 999 }, status: 'completed', conclusion: 'success' }] }
+          });
+        } else if (scenario === 'rules unavailable') {
+          mockOctokit.rest.repos.getBranchRules.mockRejectedValue(new Error('Rules access denied'));
+        } else if (scenario === 'branch unavailable') {
+          mockOctokit.rest.repos.getBranch.mockRejectedValue(new Error('Branch access denied'));
+        }
+
+        const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 5000);
+        await jest.runAllTimersAsync();
+
+        expect(await result).toBeNull();
+        const detail = scenario === 'rules unavailable' ? 'Rules access denied'
+          : scenario === 'branch unavailable' ? 'Branch access denied'
+            : 'required-ci (app 15368)';
+        expect(getFilterReasons(1)?.slice(previousReasons)).toEqual(expect.arrayContaining([
+          expect.objectContaining({ dependency: 'merge', reason: expect.stringContaining(detail) })
+        ]));
+      }
+    );
+
+    test.each(['queued', 'failure', 'success', 'neutral', 'skipped', 'no checks'])(
+      'uses test-merge checks when present, otherwise head checks: %s', async state => {
+        jest.useFakeTimers();
+        const mergePR = { ...prDetails, merge_commit_sha: 'merge123' };
+        mockOctokit.rest.pulls.get.mockResolvedValue({ data: mergePR });
+        mockOctokit.rest.repos.getBranchRules.mockResolvedValue({
+          data: [{
+            type: 'required_status_checks',
+            parameters: { required_status_checks: [{ context: 'required-ci', integration_id: 15368 }] }
+          }]
+        });
+        mockOctokit.rest.repos.getCombinedStatusForRef.mockResolvedValue({
+          data: { state: 'pending', total_count: 0, statuses: [] }
+        });
+        mockOctokit.rest.checks.listForRef.mockImplementation(async ({ ref }) => ({
+          data: {
+            check_runs: ref === 'merge123' && state === 'no checks' ? [] : [{
+              name: 'required-ci',
+              app: { id: 15368 },
+              status: ref === 'merge123' && state === 'queued' ? 'queued' : 'completed',
+              conclusion: ref === 'merge123' ? (state === 'queued' ? null : state) : 'success'
+            }]
+          }
+        }));
+
+        const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 10);
+        await jest.runAllTimersAsync();
+
+        expect(await result).toEqual(['queued', 'failure'].includes(state) ? null : mergePR);
+      }
+    );
 
     test('rejects failing status checks', async () => {
       mockOctokit.rest.repos.getCombinedStatusForRef.mockResolvedValue({ data: { state: 'failure' } });
@@ -1330,7 +1500,7 @@ Updates dependency-B from 2.1.0 to 2.1.1
       expect(await waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 60, 'original123', 10)).toEqual(prDetails);
       expect(mockOctokit.rest.repos.getCombinedStatusForRef).toHaveBeenCalledTimes(1);
       expect(mockOctokit.rest.repos.getCombinedStatusForRef).toHaveBeenCalledWith({
-        owner: 'owner', repo: 'repo', ref: 'updated123'
+        owner: 'owner', repo: 'repo', ref: 'updated123', per_page: 100, page: 1
       });
     });
 
@@ -1376,8 +1546,14 @@ Updates dependency-B from 2.1.0 to 2.1.1
       expect(core.warning).toHaveBeenCalledWith(expect.stringContaining('Could not verify complete PR commit history'));
     });
 
-    test('revalidates checks if the head changes during commit validation', async () => {
-      const latestPR = { ...prDetails, head: { sha: 'latest123' } };
+    test.each(['head', 'base', 'test merge', 'target branch'])('revalidates checks if the %s changes during commit validation', async change => {
+      const latestPR = {
+        ...prDetails,
+        ...(change === 'head' ? { head: { sha: 'latest123' } } : {}),
+        ...(change === 'base' ? { base: { ref: 'main', sha: 'latest-base' } } : {}),
+        ...(change === 'test merge' ? { merge_commit_sha: 'latest-merge' } : {}),
+        ...(change === 'target branch' ? { base: { ref: 'release', sha: 'release-base' } } : {})
+      };
       mockOctokit.rest.pulls.get
         .mockResolvedValueOnce({ data: prDetails })
         .mockResolvedValue({ data: latestPR });
@@ -1385,7 +1561,9 @@ Updates dependency-B from 2.1.0 to 2.1.1
       expect(await waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 60, 'original123', 10)).toEqual(latestPR);
       expect(mockOctokit.rest.pulls.listCommits).toHaveBeenCalledTimes(2);
       expect(mockOctokit.rest.repos.getCombinedStatusForRef).toHaveBeenLastCalledWith({
-        owner: 'owner', repo: 'repo', ref: 'latest123'
+        owner: 'owner', repo: 'repo',
+        ref: change === 'head' ? 'latest123' : change === 'test merge' ? 'latest-merge' : 'updated123',
+        per_page: 100, page: 1
       });
     });
   });
@@ -1425,7 +1603,7 @@ describe('evaluateChecks', () => {
     expect(evaluateChecks({ state: 'pending', total_count: 0 }, noCheckRuns)).toEqual({ failed: false, pending: false });
   });
 
-  test.each(['queued', 'in_progress'])(
+  test.each(['queued', 'in_progress', 'waiting', 'requested', 'pending'])(
     'returns pending=true when a check run has status "%s"',
     (status) => {
       const checkRuns = [{ status, conclusion: null }];

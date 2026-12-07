@@ -37796,7 +37796,7 @@ function evaluateChecks(combinedStatus, checkRuns) {
     run.conclusion === 'stale'
   );
   const anyCheckPending = checkRuns.some(run =>
-    run.status === 'queued' || run.status === 'in_progress'
+    run.status !== 'completed'
   );
 
   return {
@@ -38259,6 +38259,102 @@ async function updatePRBranch(octokit, pullNumber, prDetails) {
   }
 }
 
+async function getRequiredStatusChecks(octokit, owner, repo, branch) {
+  const requiredChecks = [];
+  let page = 1;
+  let rules;
+  do {
+    ({ data: rules } = await octokit.rest.repos.getBranchRules({
+      owner, repo, branch, per_page: 100, page
+    }));
+    for (const rule of rules) {
+      if (rule.type === 'required_status_checks') {
+        requiredChecks.push(...rule.parameters.required_status_checks.map(check => ({
+          context: check.context,
+          appId: check.integration_id
+        })));
+      }
+    }
+    page++;
+  } while (rules.length === 100);
+  const { data: branchDetails } = await octokit.rest.repos.getBranch({ owner, repo, branch });
+  const classicChecks = branchDetails.protection?.required_status_checks;
+  for (const context of classicChecks?.contexts || []) {
+    if (!classicChecks.checks?.some(check => check.context === context)) {
+      requiredChecks.push({ context });
+    }
+  }
+  requiredChecks.push(...(classicChecks?.checks || []).map(check => ({
+    context: check.context,
+    appId: check.app_id
+  })));
+  return requiredChecks;
+}
+
+async function getChecksForRef(octokit, owner, repo, ref) {
+  let page = 1;
+  let combinedStatus;
+  let statuses;
+  do {
+    const { data } = await octokit.rest.repos.getCombinedStatusForRef({
+      owner, repo, ref, per_page: 100, page
+    });
+    combinedStatus ??= { ...data, statuses: [] };
+    statuses = data.statuses || [];
+    combinedStatus.statuses.push(...statuses);
+    page++;
+  } while (statuses.length === 100);
+
+  page = 1;
+  const checkRuns = [];
+  let runs;
+  do {
+    const { data } = await octokit.rest.checks.listForRef({
+      owner, repo, ref, filter: 'latest', per_page: 100, page
+    });
+    runs = data.check_runs || [];
+    checkRuns.push(...runs);
+    page++;
+  } while (runs.length === 100);
+
+  return { combinedStatus, checkRuns, ref };
+}
+
+async function getPRChecks(octokit, owner, repo, prDetails) {
+  if (prDetails.merge_commit_sha && prDetails.merge_commit_sha !== prDetails.head.sha) {
+    const mergeChecks = await getChecksForRef(octokit, owner, repo, prDetails.merge_commit_sha);
+    // GitHub gives reported test-merge checks precedence over head checks.
+    if (mergeChecks.combinedStatus.total_count > 0 || mergeChecks.checkRuns.length > 0) {
+      return mergeChecks;
+    }
+  }
+  return getChecksForRef(octokit, owner, repo, prDetails.head.sha);
+}
+
+async function getRequiredLegacyContexts(octokit, owner, repo, pullNumber, ref) {
+  // REST commit statuses omit the originating App ID; ask GitHub whether they satisfy this PR's requirements.
+  const result = await octokit.graphql(`
+    query RequiredLegacyChecks($owner: String!, $repo: String!, $ref: GitObjectID!, $pullNumber: Int!) {
+      repository(owner: $owner, name: $repo) {
+        object(oid: $ref) {
+          ... on Commit {
+            status {
+              contexts {
+                context
+                state
+                isRequired(pullRequestNumber: $pullNumber)
+              }
+            }
+          }
+        }
+      }
+    }
+  `, { owner, repo, ref, pullNumber });
+  return new Set((result.repository?.object?.status?.contexts || [])
+    .filter(status => status.isRequired && status.state === 'SUCCESS')
+    .map(status => status.context));
+}
+
 /**
  * Wait for checks to pass after updating a PR branch
  *
@@ -38275,6 +38371,9 @@ async function waitForChecksAfterUpdate(octokit, owner, repo, pullNumber, maxWai
   const startTime = Date.now();
   const maxWaitMs = maxWaitSeconds * 1000;
   let attempt = 0;
+  let requiredChecks;
+  let requiredChecksBranch;
+  let waitingReason = 'Waiting for an updated head and mergeable state';
   
   info(`Waiting up to ${maxWaitSeconds} seconds for checks to pass on PR #${pullNumber} after branch update...`);
   
@@ -38294,30 +38393,50 @@ async function waitForChecksAfterUpdate(octokit, owner, repo, pullNumber, maxWai
           return null;
         }
 
+        if (!requiredChecks || requiredChecksBranch !== prDetails.base.ref) {
+          requiredChecks = await getRequiredStatusChecks(octokit, owner, repo, prDetails.base.ref);
+          requiredChecksBranch = prDetails.base.ref;
+        }
+
         // Evaluate both APIs via shared helper — see evaluateChecks() for API documentation.
-        const { data: combinedStatus } = await octokit.rest.repos.getCombinedStatusForRef({
-          owner,
-          repo,
-          ref: prDetails.head.sha
-        });
-        const { data: checkRunsData } = await octokit.rest.checks.listForRef({
-          owner,
-          repo,
-          ref: prDetails.head.sha
-        });
+        const { combinedStatus, checkRuns, ref: checksRef } = await getPRChecks(octokit, owner, repo, prDetails);
         const { failed: checksFailed, pending: checksPending } = evaluateChecks(
           combinedStatus,
-          checkRunsData.check_runs || []
+          checkRuns
         );
-        const statusSuccess = combinedStatus.state === 'success' || combinedStatus.total_count === 0;
-
-        // If any check has failed, no point in waiting
         if (checksFailed) {
           warning(`Checks failed for PR #${pullNumber} after branch update`);
+          recordFilterReason(pullNumber, 'merge', 'Checks failed after branch update');
           return null;
         }
-        
-        if (prDetails.mergeable_state !== 'behind' && statusSuccess && !checksPending) {
+
+        const statusSuccess = combinedStatus.state === 'success' || combinedStatus.total_count === 0;
+        const needsLegacySourceVerification = requiredChecks.some(required =>
+          required.appId > 0 && combinedStatus.statuses.some(status => status.context === required.context)
+        );
+        const requiredLegacyContexts = needsLegacySourceVerification
+          ? await getRequiredLegacyContexts(octokit, owner, repo, pullNumber, checksRef)
+          : new Set();
+        const pendingRequiredChecks = requiredChecks.filter(required => {
+          const passingRun = checkRuns.some(run =>
+            run.name === required.context &&
+            (!(required.appId > 0) || run.app?.id === required.appId) &&
+            run.status === 'completed' &&
+            ['success', 'neutral', 'skipped'].includes(run.conclusion)
+          );
+          const passingStatus = (!(required.appId > 0) || requiredLegacyContexts.has(required.context)) &&
+            combinedStatus.statuses.some(status =>
+              status.context === required.context && status.state === 'success'
+            );
+          return !passingRun && !passingStatus;
+        });
+        waitingReason = pendingRequiredChecks.length > 0
+          ? `Required status checks have not passed: ${pendingRequiredChecks.map(check =>
+            check.context + (check.appId > 0 ? ` (app ${check.appId})` : '')
+          ).join(', ')}`
+          : 'Checks are pending or the branch is behind';
+
+        if (prDetails.mergeable_state !== 'behind' && statusSuccess && !checksPending && pendingRequiredChecks.length === 0) {
           if (!await hasOnlyDependabotCommits(octokit, owner, repo, pullNumber, prDetails.commits)) {
             return null;
           }
@@ -38328,6 +38447,9 @@ async function waitForChecksAfterUpdate(octokit, owner, repo, pullNumber, maxWai
             pull_number: pullNumber
           });
           if (confirmedPR.head.sha === prDetails.head.sha &&
+              confirmedPR.base.ref === prDetails.base.ref &&
+              confirmedPR.base.sha === prDetails.base.sha &&
+              confirmedPR.merge_commit_sha === prDetails.merge_commit_sha &&
               confirmedPR.mergeable && confirmedPR.mergeable_state !== 'behind' &&
               Date.now() - startTime < maxWaitMs) {
             info(`Checks passed for PR #${pullNumber} on updated head ${prDetails.head.sha} after ${Math.round((Date.now() - startTime) / 1000)}s`);
@@ -38343,17 +38465,20 @@ async function waitForChecksAfterUpdate(octokit, owner, repo, pullNumber, maxWai
       // Timeout check after API calls – ensures we don't sleep past the deadline
       const elapsedMs = Date.now() - startTime;
       if (elapsedMs >= maxWaitMs) {
-        warning(`Timeout waiting for checks to pass on PR #${pullNumber} (waited ${Math.round(elapsedMs / 1000)}s)`);
+        warning(`Timeout waiting for checks to pass on PR #${pullNumber} (waited ${Math.round(elapsedMs / 1000)}s): ${waitingReason}`);
+        recordFilterReason(pullNumber, 'merge', `Checks timed out: ${waitingReason}`);
         return null;
       }
       
       await new Promise(resolve => setTimeout(resolve, Math.min(retryDelayMs, maxWaitMs - elapsedMs)));
       
     } catch (error) {
+      waitingReason = `Could not verify checks: ${error.message}`;
       warning(`Error checking PR #${pullNumber} status (attempt ${attempt}): ${error.message}`);
       const elapsedMs = Date.now() - startTime;
       if (elapsedMs >= maxWaitMs) {
-        warning(`Timeout waiting for checks to pass on PR #${pullNumber} (waited ${Math.round(elapsedMs / 1000)}s)`);
+        warning(`Timeout waiting for checks to pass on PR #${pullNumber} (waited ${Math.round(elapsedMs / 1000)}s): ${waitingReason}`);
+        recordFilterReason(pullNumber, 'merge', `Checks timed out: ${waitingReason}`);
         return null;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(retryDelayMs, maxWaitMs - elapsedMs)));
@@ -38855,6 +38980,7 @@ async function run() {
           }
 
           let updatedHeadSha;
+          let validatedPRDetails;
 
           // Check if branch needs updating and update-branch-before-merge is enabled.
           // The merge queue tests against the latest base itself, so the rebase is skipped there.
@@ -38890,6 +39016,7 @@ async function run() {
               continue;
             }
             updatedHeadSha = updatedPR.head.sha;
+            validatedPRDetails = updatedPR;
           }
 
           // Auto-approve if enabled
@@ -38968,6 +39095,9 @@ async function run() {
                   }
 
                   if (updatedHeadSha && (currentPRDetails.head.sha !== updatedHeadSha ||
+                      currentPRDetails.base.ref !== validatedPRDetails.base.ref ||
+                      currentPRDetails.base.sha !== validatedPRDetails.base.sha ||
+                      currentPRDetails.merge_commit_sha !== validatedPRDetails.merge_commit_sha ||
                       currentPRDetails.mergeable_state === 'behind')) {
                     warning(`Skipping PR #${pr.number}: branch changed after rebase validation`);
                     recordFilterReason(pr.number, 'merge', 'Branch changed after rebase validation');

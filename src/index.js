@@ -163,6 +163,7 @@ async function run() {
           }
 
           let updatedHeadSha;
+          let validatedPRDetails;
 
           // Check if branch needs updating and update-branch-before-merge is enabled.
           // The merge queue tests against the latest base itself, so the rebase is skipped there.
@@ -198,6 +199,7 @@ async function run() {
               continue;
             }
             updatedHeadSha = updatedPR.head.sha;
+            validatedPRDetails = updatedPR;
           }
 
           // Auto-approve if enabled
@@ -276,6 +278,9 @@ async function run() {
                   }
 
                   if (updatedHeadSha && (currentPRDetails.head.sha !== updatedHeadSha ||
+                      currentPRDetails.base.ref !== validatedPRDetails.base.ref ||
+                      currentPRDetails.base.sha !== validatedPRDetails.base.sha ||
+                      currentPRDetails.merge_commit_sha !== validatedPRDetails.merge_commit_sha ||
                       currentPRDetails.mergeable_state === 'behind')) {
                     core.warning(`Skipping PR #${pr.number}: branch changed after rebase validation`);
                     recordFilterReason(pr.number, 'merge', 'Branch changed after rebase validation');
