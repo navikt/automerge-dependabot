@@ -28,6 +28,9 @@ describe('run', () => {
       },
       checks: {
         listForRef: jest.fn()
+      },
+      actions: {
+        listWorkflowRunsForRepo: jest.fn()
       }
     }
   };
@@ -118,6 +121,9 @@ describe('run', () => {
       updatePullRequestBranch: { pullRequest: { headRefOid: 'rebased123' } }
     });
     mockOctokit.rest.checks.listForRef.mockResolvedValue({ data: { check_runs: [] } });
+    mockOctokit.rest.actions.listWorkflowRunsForRepo.mockImplementation(async ({ check_suite_id }) => ({
+      data: { workflow_runs: [{ check_suite_id, event: 'pull_request' }] }
+    }));
   });
 
   test('handles direct token value', async () => {
@@ -1243,7 +1249,7 @@ describe('run', () => {
       mockOctokit.rest.pulls.list.mockResolvedValue({ data: [behindPR] });
     });
 
-    test('waits for required CI to register and pass before merging the rebased head', async () => {
+    test.each(['missing CI', 'successful manual CI', 'required approval'])('waits for eligible required CI before merging the rebased head: %s', async scenario => {
       jest.useFakeTimers();
       try {
         const behindDetails = {
@@ -1255,6 +1261,17 @@ describe('run', () => {
         };
         let checksReady = false;
         let checkPolls = 0;
+        let approved = false;
+        if (scenario === 'required approval') {
+          core.getInput.mockImplementation(name => {
+            if (name === 'update-branch-before-merge' || name === 'auto-approve') return 'true';
+            return defaultInputs[name] || '';
+          });
+          mockOctokit.rest.pulls.createReview.mockImplementationOnce(async () => {
+            approved = true;
+            return {};
+          });
+        }
         mockOctokit.rest.pulls.get
           .mockResolvedValueOnce({ data: behindDetails })
           .mockResolvedValueOnce({ data: behindDetails })
@@ -1262,7 +1279,7 @@ describe('run', () => {
             data: {
               ...behindDetails,
               head: { sha: 'rebased123' },
-              mergeable_state: checksReady ? 'clean' : 'blocked'
+              mergeable_state: checksReady && (scenario !== 'required approval' || approved) ? 'clean' : 'blocked'
             }
           }));
         mockOctokit.rest.repos.getBranchRules.mockResolvedValue({
@@ -1282,22 +1299,41 @@ describe('run', () => {
             return { data: { check_runs: [{ name: 'Lint and build', app: { id: 15368 }, status: 'completed', conclusion: 'success' }] } };
           }
           checkPolls++;
-          if (checkPolls === 1) return { data: { check_runs: [] } };
+          if (checkPolls === 1) {
+            return {
+              data: {
+                check_runs: scenario === 'missing CI' ? [] : [{
+                  name: 'Lint and build',
+                  app: { id: 15368, slug: 'github-actions' },
+                  check_suite: { id: 300 },
+                  status: 'completed',
+                  conclusion: 'success'
+                }]
+              }
+            };
+          }
           checksReady = checkPolls >= 3;
           return {
             data: {
               check_runs: [{
                 name: 'Lint and build',
-                app: { id: 15368 },
+                app: { id: 15368, slug: 'github-actions' },
+                check_suite: { id: 400 },
                 status: checksReady ? 'completed' : 'queued',
                 conclusion: checksReady ? 'success' : null
               }]
             }
           };
         });
+        mockOctokit.rest.actions.listWorkflowRunsForRepo.mockImplementation(async ({ check_suite_id }) => ({
+          data: { workflow_runs: [{ check_suite_id, event: check_suite_id === 300 ? 'workflow_dispatch' : 'pull_request' }] }
+        }));
         mockOctokit.rest.pulls.merge.mockImplementation(async () => {
           if (!checksReady) {
             throw new Error('Repository rule violations found: Required status check "Lint and build" is queued');
+          }
+          if (scenario === 'required approval' && !approved) {
+            throw new Error('Pull request review is required');
           }
           return { data: { merged: true } };
         });

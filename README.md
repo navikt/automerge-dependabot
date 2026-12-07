@@ -67,6 +67,9 @@ The token requires the following permissions:
 - `pull-requests: write` - To merge PRs, approve PRs (`auto-approve`), and update branches (`update-branch-before-merge`)
 - `checks: read` - To read check run results when using `update-branch-before-merge`
 - `statuses: read` - To read commit statuses when using `update-branch-before-merge`
+- `actions: read` - To verify the triggering event of required GitHub Actions checks after a branch update
+
+For GitHub App tokens, grant the App read access to Actions and approve the updated installation permissions. If the token step explicitly requests permissions, add `permission-actions: read` alongside its existing permissions. If required workflow metadata cannot be verified, the action waits until the timeout and skips the PR.
 
 Note: Using GITHUB_TOKEN will not trigger on.push events (Ref: [github docs](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)), recommend using a [github app token](https://github.com/actions/create-github-app-token) & merge-method `merge` to merge as App-login. See example below.
 
@@ -198,6 +201,8 @@ The final merge still uses `merge-method`; rebasing the PR branch does not chang
 
 Existing PRs containing non-Dependabot commits, including merge commits from earlier branch updates, remain excluded.
 
+Required GitHub Actions checks must come from an eligible workflow event: `push`, `pull_request`, `pull_request_review`, `pull_request_target`, `deployment`, or `deployment_status`. Successful manual (`workflow_dispatch`) or scheduled runs do not satisfy these requirements. Checks from external GitHub Apps are not subject to this event restriction.
+
 **Note**: This feature relies on the `mergeable_state` field from GitHub's pull request API, which GitHub considers "in flux". While widely used and stable in practice, its behavior may change without notice.
 
 ### `max-update-wait-seconds`
@@ -229,6 +234,7 @@ jobs:
       pull-requests: write   # Required to merge PRs (and approve if auto-approve is enabled)
       checks: read           # Required to read check runs (update-branch-before-merge)
       statuses: read         # Required to read commit statuses (update-branch-before-merge)
+      actions: read          # Required to verify required Actions checks after branch updates
     steps:
       - name: Automerge Dependabot PRs
         uses: navikt/automerge-dependabot@v1.2.2

@@ -661,6 +661,30 @@ async function getRequiredLegacyContexts(octokit, owner, repo, pullNumber, ref) 
     .map(status => status.context));
 }
 
+async function isEligiblePRCheck(octokit, owner, repo, run, workflowEligibility) {
+  if (run.app?.slug !== 'github-actions') return true;
+
+  const suiteId = run.check_suite?.id;
+  if (!suiteId) return false;
+  if (!workflowEligibility.has(suiteId)) {
+    let data;
+    try {
+      ({ data } = await octokit.rest.actions.listWorkflowRunsForRepo({
+        owner, repo, check_suite_id: suiteId, per_page: 1
+      }));
+    } catch (error) {
+      throw new Error(`Could not read workflow metadata for required check '${run.name}'. Ensure the token has actions: read permission: ${error.message}`, { cause: error });
+    }
+    const workflow = data.workflow_runs.find(candidate => candidate.check_suite_id === suiteId);
+    if (!workflow) return false;
+    workflowEligibility.set(suiteId, [
+      'push', 'pull_request', 'pull_request_review', 'pull_request_target',
+      'deployment', 'deployment_status'
+    ].includes(workflow.event));
+  }
+  return workflowEligibility.get(suiteId);
+}
+
 /**
  * Wait for checks to pass after updating a PR branch
  *
@@ -680,6 +704,7 @@ async function waitForChecksAfterUpdate(octokit, owner, repo, pullNumber, maxWai
   let requiredChecks;
   let requiredChecksBranch;
   let waitingReason = 'Waiting for an updated head and mergeable state';
+  const workflowEligibility = new Map();
   
   core.info(`Waiting up to ${maxWaitSeconds} seconds for checks to pass on PR #${pullNumber} after branch update...`);
   
@@ -723,19 +748,25 @@ async function waitForChecksAfterUpdate(octokit, owner, repo, pullNumber, maxWai
         const requiredLegacyContexts = needsLegacySourceVerification
           ? await getRequiredLegacyContexts(octokit, owner, repo, pullNumber, checksRef)
           : new Set();
-        const pendingRequiredChecks = requiredChecks.filter(required => {
-          const passingRun = checkRuns.some(run =>
-            run.name === required.context &&
-            (!(required.appId > 0) || run.app?.id === required.appId) &&
-            run.status === 'completed' &&
-            ['success', 'neutral', 'skipped'].includes(run.conclusion)
-          );
+        const pendingRequiredChecks = [];
+        for (const required of requiredChecks) {
+          let passingRun = false;
+          for (const run of checkRuns) {
+            if (run.name === required.context &&
+                (!(required.appId > 0) || run.app?.id === required.appId) &&
+                run.status === 'completed' &&
+                ['success', 'neutral', 'skipped'].includes(run.conclusion) &&
+                await isEligiblePRCheck(octokit, owner, repo, run, workflowEligibility)) {
+              passingRun = true;
+              break;
+            }
+          }
           const passingStatus = (!(required.appId > 0) || requiredLegacyContexts.has(required.context)) &&
             combinedStatus.statuses.some(status =>
               status.context === required.context && status.state === 'success'
             );
-          return !passingRun && !passingStatus;
-        });
+          if (!passingRun && !passingStatus) pendingRequiredChecks.push(required);
+        }
         waitingReason = pendingRequiredChecks.length > 0
           ? `Required status checks have not passed: ${pendingRequiredChecks.map(check =>
             check.context + (check.appId > 0 ? ` (app ${check.appId})` : '')

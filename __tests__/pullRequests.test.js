@@ -1254,7 +1254,8 @@ Updates dependency-B from 2.1.0 to 2.1.1
               data: { protection: { required_status_checks: { contexts: [], checks: [] } } }
             })
           },
-          checks: { listForRef: jest.fn().mockResolvedValue({ data: { check_runs: [] } }) }
+          checks: { listForRef: jest.fn().mockResolvedValue({ data: { check_runs: [] } }) },
+          actions: { listWorkflowRunsForRepo: jest.fn().mockResolvedValue({ data: { workflow_runs: [] } }) }
         }
       };
     });
@@ -1362,7 +1363,60 @@ Updates dependency-B from 2.1.0 to 2.1.1
       expect(await result).toEqual(isRequired ? prDetails : null);
     });
 
-    test.each(['missing check', 'later rules page', 'wrong app', 'rules unavailable', 'branch unavailable'])(
+    test.each([
+      ['push', true],
+      ['pull_request', true],
+      ['pull_request_review', true],
+      ['pull_request_target', true],
+      ['deployment', true],
+      ['deployment_status', true],
+      ['workflow_dispatch', false],
+      ['schedule', false],
+      ['missing metadata', false],
+      ['delayed metadata', true],
+      ['wrong suite', false],
+      ['missing suite', false],
+      ['external App', true]
+    ])('accepts only verifiable PR-eligible required checks: %s', async (source, expected) => {
+      jest.useFakeTimers();
+      mockOctokit.rest.repos.getBranchRules.mockResolvedValue({
+        data: [{
+          type: 'required_status_checks',
+          parameters: { required_status_checks: [{ context: 'required-ci' }] }
+        }]
+      });
+      mockOctokit.rest.checks.listForRef.mockResolvedValue({
+        data: {
+          check_runs: [{
+            name: 'required-ci',
+            app: { slug: source === 'external App' ? 'external-ci' : 'github-actions' },
+            check_suite: source === 'missing suite' ? null : { id: 100 },
+            status: 'completed',
+            conclusion: 'success'
+          }]
+        }
+      });
+      mockOctokit.rest.actions.listWorkflowRunsForRepo.mockResolvedValue({
+        data: {
+          workflow_runs: source === 'missing metadata' ? [] : [{
+            check_suite_id: source === 'wrong suite' ? 999 : 100,
+            event: source
+          }]
+        }
+      });
+      if (source === 'delayed metadata') {
+        mockOctokit.rest.actions.listWorkflowRunsForRepo
+          .mockResolvedValueOnce({ data: { workflow_runs: [] } })
+          .mockResolvedValue({ data: { workflow_runs: [{ check_suite_id: 100, event: 'pull_request' }] } });
+      }
+
+      const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 10);
+      await jest.runAllTimersAsync();
+
+      expect(await result).toEqual(expected ? prDetails : null);
+    });
+
+    test.each(['missing check', 'later rules page', 'wrong app', 'rules unavailable', 'branch unavailable', 'workflow metadata unavailable'])(
       'skips safely and records why required checks could not be verified: %s', async scenario => {
         jest.useFakeTimers();
         const previousReasons = getFilterReasons(1)?.length || 0;
@@ -1385,6 +1439,18 @@ Updates dependency-B from 2.1.0 to 2.1.1
           mockOctokit.rest.repos.getBranchRules.mockRejectedValue(new Error('Rules access denied'));
         } else if (scenario === 'branch unavailable') {
           mockOctokit.rest.repos.getBranch.mockRejectedValue(new Error('Branch access denied'));
+        } else if (scenario === 'workflow metadata unavailable') {
+          mockOctokit.rest.checks.listForRef.mockResolvedValue({
+            data: {
+              check_runs: [{
+                name: 'required-ci', app: { id: 15368, slug: 'github-actions' },
+                check_suite: { id: 100 }, status: 'completed', conclusion: 'success'
+              }]
+            }
+          });
+          mockOctokit.rest.actions.listWorkflowRunsForRepo.mockRejectedValue(
+            Object.assign(new Error('Resource not accessible by integration'), { status: 403 })
+          );
         }
 
         const result = waitForChecksAfterUpdate(mockOctokit, 'owner', 'repo', 1, 1, 'original123', 5000);
@@ -1393,6 +1459,7 @@ Updates dependency-B from 2.1.0 to 2.1.1
         expect(await result).toBeNull();
         const detail = scenario === 'rules unavailable' ? 'Rules access denied'
           : scenario === 'branch unavailable' ? 'Branch access denied'
+            : scenario === 'workflow metadata unavailable' ? 'actions: read'
             : 'required-ci (app 15368)';
         expect(getFilterReasons(1)?.slice(previousReasons)).toEqual(expect.arrayContaining([
           expect.objectContaining({ dependency: 'merge', reason: expect.stringContaining(detail) })
