@@ -22,10 +22,15 @@ describe('run', () => {
       },
       repos: {
         getCombinedStatusForRef: jest.fn(),
-        get: jest.fn()
+        get: jest.fn(),
+        getBranch: jest.fn(),
+        getBranchRules: jest.fn()
       },
       checks: {
         listForRef: jest.fn()
+      },
+      actions: {
+        listWorkflowRunsForRepo: jest.fn()
       }
     }
   };
@@ -105,6 +110,10 @@ describe('run', () => {
     mockOctokit.rest.repos.get.mockResolvedValue({
       data: { default_branch: 'main' }
     });
+    mockOctokit.rest.repos.getBranch.mockResolvedValue({
+      data: { protection: { required_status_checks: { contexts: [], checks: [] } } }
+    });
+    mockOctokit.rest.repos.getBranchRules.mockResolvedValue({ data: [] });
     
     mockOctokit.rest.pulls.merge.mockResolvedValue({ data: { merged: true } });
     mockOctokit.rest.pulls.updateBranch.mockResolvedValue({});
@@ -112,6 +121,9 @@ describe('run', () => {
       updatePullRequestBranch: { pullRequest: { headRefOid: 'rebased123' } }
     });
     mockOctokit.rest.checks.listForRef.mockResolvedValue({ data: { check_runs: [] } });
+    mockOctokit.rest.actions.listWorkflowRunsForRepo.mockImplementation(async ({ check_suite_id }) => ({
+      data: { workflow_runs: [{ check_suite_id, event: 'pull_request' }] }
+    }));
   });
 
   test('handles direct token value', async () => {
@@ -896,6 +908,7 @@ describe('run', () => {
           data: {
             node_id: 'PR_2',
             mergeable: true,
+            base: { ref: 'main', sha: 'base123' },
             mergeable_state: secondPRReads === 2 ? 'behind' : 'clean',
             head: { sha: secondPRReads > 2 ? 'rebased456' : 'def456' }
           }
@@ -1236,11 +1249,114 @@ describe('run', () => {
       mockOctokit.rest.pulls.list.mockResolvedValue({ data: [behindPR] });
     });
 
+    test.each(['missing CI', 'successful manual CI', 'required approval'])('waits for eligible required CI before merging the rebased head: %s', async scenario => {
+      jest.useFakeTimers();
+      try {
+        const behindDetails = {
+          node_id: 'PR_1',
+          mergeable: true,
+          mergeable_state: 'behind',
+          base: { ref: 'main', sha: 'base123' },
+          head: { sha: 'abc123' }
+        };
+        let checksReady = false;
+        let checkPolls = 0;
+        let approved = false;
+        if (scenario === 'required approval') {
+          core.getInput.mockImplementation(name => {
+            if (name === 'update-branch-before-merge' || name === 'auto-approve') return 'true';
+            return defaultInputs[name] || '';
+          });
+          mockOctokit.rest.pulls.createReview.mockImplementationOnce(async () => {
+            approved = true;
+            return {};
+          });
+        }
+        mockOctokit.rest.pulls.get
+          .mockResolvedValueOnce({ data: behindDetails })
+          .mockResolvedValueOnce({ data: behindDetails })
+          .mockImplementation(async () => ({
+            data: {
+              ...behindDetails,
+              head: { sha: 'rebased123' },
+              mergeable_state: checksReady && (scenario !== 'required approval' || approved) ? 'clean' : 'blocked'
+            }
+          }));
+        mockOctokit.rest.repos.getBranchRules.mockResolvedValue({
+          data: [{
+            type: 'required_status_checks',
+            parameters: {
+              strict_required_status_checks_policy: true,
+              required_status_checks: [{ context: 'Lint and build', integration_id: 15368 }]
+            }
+          }]
+        });
+        mockOctokit.rest.repos.getCombinedStatusForRef.mockResolvedValue({
+          data: { state: 'pending', total_count: 0, statuses: [] }
+        });
+        mockOctokit.rest.checks.listForRef.mockImplementation(async ({ ref }) => {
+          if (ref === 'abc123') {
+            return { data: { check_runs: [{ name: 'Lint and build', app: { id: 15368 }, status: 'completed', conclusion: 'success' }] } };
+          }
+          checkPolls++;
+          if (checkPolls === 1) {
+            return {
+              data: {
+                check_runs: scenario === 'missing CI' ? [] : [{
+                  name: 'Lint and build',
+                  app: { id: 15368, slug: 'github-actions' },
+                  check_suite: { id: 300 },
+                  status: 'completed',
+                  conclusion: 'success'
+                }]
+              }
+            };
+          }
+          checksReady = checkPolls >= 3;
+          return {
+            data: {
+              check_runs: [{
+                name: 'Lint and build',
+                app: { id: 15368, slug: 'github-actions' },
+                check_suite: { id: 400 },
+                status: checksReady ? 'completed' : 'queued',
+                conclusion: checksReady ? 'success' : null
+              }]
+            }
+          };
+        });
+        mockOctokit.rest.actions.listWorkflowRunsForRepo.mockImplementation(async ({ check_suite_id }) => ({
+          data: { workflow_runs: [{ check_suite_id, event: check_suite_id === 300 ? 'workflow_dispatch' : 'pull_request' }] }
+        }));
+        mockOctokit.rest.pulls.merge.mockImplementation(async () => {
+          if (!checksReady) {
+            throw new Error('Repository rule violations found: Required status check "Lint and build" is queued');
+          }
+          if (scenario === 'required approval' && !approved) {
+            throw new Error('Pull request review is required');
+          }
+          return { data: { merged: true } };
+        });
+
+        const result = run();
+        await jest.runAllTimersAsync();
+
+        expect(await result).toBe(1);
+        expect(core.setFailed).not.toHaveBeenCalled();
+        expect(mockOctokit.rest.pulls.merge).toHaveBeenCalledWith({
+          owner: 'owner', repo: 'repo', pull_number: 1, merge_method: 'merge', sha: 'rebased123'
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     test('uses native API rebase and merges only the validated updated head', async () => {
       const behindDetails = {
         node_id: 'PR_1',
         mergeable: true,
         mergeable_state: 'behind',
+        base: { ref: 'main', sha: 'base123' },
         head: { sha: 'abc123' }
       };
       mockOctokit.rest.pulls.get
@@ -1259,7 +1375,7 @@ describe('run', () => {
       expect(mockOctokit.graphql.mock.calls[0][0]).toContain('updateMethod: REBASE');
       expect(mockOctokit.rest.pulls.updateBranch).not.toHaveBeenCalled();
       expect(mockOctokit.rest.repos.getCombinedStatusForRef).toHaveBeenLastCalledWith({
-        owner: 'owner', repo: 'repo', ref: 'rebased123'
+        owner: 'owner', repo: 'repo', ref: 'rebased123', per_page: 100, page: 1
       });
       expect(mockOctokit.rest.pulls.listCommits).toHaveBeenCalledTimes(2);
       expect(mockOctokit.rest.pulls.merge).toHaveBeenCalledWith({
@@ -1300,6 +1416,7 @@ describe('run', () => {
         node_id: 'PR_1',
         mergeable: true,
         mergeable_state: 'behind',
+        base: { ref: 'main', sha: 'base123' },
         head: { sha: 'abc123' }
       };
       mockOctokit.rest.pulls.get
@@ -1325,9 +1442,9 @@ describe('run', () => {
 
     test('keeps the validated head pinned when retrying after a base branch change', async () => {
       mockOctokit.rest.pulls.get
-        .mockResolvedValueOnce({ data: { node_id: 'PR_1', mergeable: true, mergeable_state: 'behind', head: { sha: 'abc123' } } })
-        .mockResolvedValueOnce({ data: { node_id: 'PR_1', mergeable: true, mergeable_state: 'behind', head: { sha: 'abc123' } } })
-        .mockResolvedValue({ data: { mergeable: true, mergeable_state: 'clean', head: { sha: 'rebased123' } } });
+        .mockResolvedValueOnce({ data: { node_id: 'PR_1', mergeable: true, mergeable_state: 'behind', base: { ref: 'main', sha: 'base123' }, head: { sha: 'abc123' } } })
+        .mockResolvedValueOnce({ data: { node_id: 'PR_1', mergeable: true, mergeable_state: 'behind', base: { ref: 'main', sha: 'base123' }, head: { sha: 'abc123' } } })
+        .mockResolvedValue({ data: { mergeable: true, mergeable_state: 'clean', base: { ref: 'main', sha: 'base123' }, head: { sha: 'rebased123' } } });
       mockOctokit.rest.pulls.merge
         .mockRejectedValueOnce(new Error('Base branch was modified'))
         .mockResolvedValue({ data: { merged: true } });
@@ -1341,11 +1458,12 @@ describe('run', () => {
       expect(result).toBe(1);
     });
 
-    test('does not retry a merge after the validated rebased head changes', async () => {
+    test.each(['head', 'base', 'test merge'])('does not retry a merge after the validated %s changes', async change => {
       const behindDetails = {
         node_id: 'PR_1',
         mergeable: true,
         mergeable_state: 'behind',
+        base: { ref: 'main', sha: 'base123' },
         head: { sha: 'abc123' }
       };
       const updatedDetails = {
@@ -1357,7 +1475,12 @@ describe('run', () => {
         .mockResolvedValueOnce({ data: updatedDetails })
         .mockResolvedValueOnce({ data: updatedDetails })
         .mockResolvedValue({
-          data: { ...updatedDetails, head: { sha: 'changed123' } }
+          data: {
+            ...updatedDetails,
+            ...(change === 'head' ? { head: { sha: 'changed123' } } : {}),
+            ...(change === 'base' ? { base: { ref: 'main', sha: 'changed-base' } } : {}),
+            ...(change === 'test merge' ? { merge_commit_sha: 'changed-merge' } : {})
+          }
         });
       mockOctokit.rest.pulls.merge.mockRejectedValueOnce(new Error('Base branch was modified'));
 
@@ -1392,7 +1515,7 @@ describe('run', () => {
       mockOctokit.rest.pulls.get
         .mockResolvedValueOnce({ data: { node_id: 'PR_1', mergeable: true, mergeable_state: 'behind', head: { sha: 'abc123' } } })
         .mockResolvedValueOnce({ data: { node_id: 'PR_1', mergeable: true, mergeable_state: 'behind', head: { sha: 'abc123' } } })
-        .mockResolvedValue({ data: { mergeable: true, mergeable_state: 'clean', head: { sha: 'rebased123' } } });
+        .mockResolvedValue({ data: { mergeable: true, mergeable_state: 'clean', base: { ref: 'main', sha: 'base123' }, head: { sha: 'rebased123' } } });
       // First call (findMergeablePRs): status success so PR is eligible; subsequent calls
       // (waitForChecksAfterUpdate): failure so checks are considered failed after branch update.
       mockOctokit.rest.repos.getCombinedStatusForRef

@@ -10,7 +10,7 @@ This action has a singular purpose: automatically merge Dependabot pull requests
 
 **Hard boundaries:**
 - Only `api.github.com` — no external APIs or services
-- Minimal permissions — `contents: write`, `pull-requests: write`, `statuses: read` only
+- Minimal permissions — `contents: write`, `pull-requests: write`, `checks: read`, and `statuses: read`; `actions: read` only to verify required GitHub Actions checks after branch updates
 - Dependabot PRs only — no support for other bots or user PRs
 
 **In scope:**
@@ -22,7 +22,7 @@ This action has a singular purpose: automatically merge Dependabot pull requests
 **Out of scope:**
 - Support for non-Dependabot PRs
 - Additional API integrations beyond GitHub
-- Requirements for additional permissions
+- Permission expansion beyond the documented requirements
 - Notification systems (Slack, email, etc.)
 - Custom workflows unrelated to Dependabot PR merging
 
